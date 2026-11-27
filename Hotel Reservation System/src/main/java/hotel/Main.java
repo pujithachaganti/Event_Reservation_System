@@ -1,0 +1,79 @@
+package hotel;
+
+import com.sun.net.httpserver.*;
+import java.awt.Desktop;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.time.*;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+
+/** Dependency-free HTTP application for the Hotel Atelier booking system. */
+public class Main {
+  static final Path DATA = Paths.get("data/hotel.json");
+  static final Store STORE = new Store(DATA);
+  static final BookingManager MANAGER = new BookingManager(STORE);
+  public static void main(String[] args) throws Exception {
+    int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
+    HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+    server.createContext("/api/", Main::api);
+    server.createContext("/", Main::staticFile);
+    server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+    server.start(); String url="http://localhost:"+port; System.out.println("Hotel Atelier running at " + url); try { if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI.create(url)); } catch (Exception e) { System.err.println("Could not open browser automatically: " + e.getMessage()); }
+  }
+  static void staticFile(HttpExchange x) throws IOException {
+    String p=x.getRequestURI().getPath(); if(p.equals("/")) p="/index.html";
+    Path file=Paths.get("src/main/resources/public").resolve(p.substring(1)).normalize();
+    if(!file.startsWith(Paths.get("src/main/resources/public")) || !Files.exists(file)) { send(x,404,"Not found"); return; }
+    byte[] b=Files.readAllBytes(file); x.getResponseHeaders().set("Content-Type",p.endsWith(".css")?"text/css; charset=utf-8":p.endsWith(".js")?"text/javascript; charset=utf-8":"text/html; charset=utf-8"); x.sendResponseHeaders(200,b.length); x.getResponseBody().write(b); x.close();
+  }
+  static void api(HttpExchange x) throws IOException {
+    try {
+      String method=x.getRequestMethod(), path=x.getRequestURI().getPath(); Map<String,Object> q=query(x.getRequestURI().getRawQuery()); Map<String,Object> body=method.equals("POST")||method.equals("PUT")?Json.object(new String(x.getRequestBody().readAllBytes(),StandardCharsets.UTF_8)):new HashMap<>(); Object result;
+      if(path.equals("/api/rooms") && method.equals("GET")) result=MANAGER.search(q);
+      else if(path.equals("/api/bookings") && method.equals("POST")) result=MANAGER.book(body);
+      else if(path.equals("/api/booking") && method.equals("GET")) result=MANAGER.lookup(str(q,"id"));
+      else if(path.equals("/api/cancel") && method.equals("POST")) result=MANAGER.cancel(str(body,"id"));
+      else if(path.equals("/api/admin") && method.equals("GET")) result=STORE.admin();
+      else if(path.equals("/api/admin/room") && method.equals("POST")) result=STORE.addRoom(body);
+      else if(path.equals("/api/admin/room") && method.equals("PUT")) result=STORE.updateRoom(body);
+      else if(path.equals("/api/admin/room") && method.equals("DELETE")) result=STORE.removeRoom(str(body,"id"));
+      else if(path.equals("/api/admin/booking") && method.equals("POST")) result=STORE.adminBooking(str(body,"id"));
+      else { send(x,404,"{\"error\":\"Endpoint not found\"}"); return; }
+      send(x,200,Json.stringify(result));
+    } catch(IllegalArgumentException e){ send(x,400,Json.stringify(Map.of("error",e.getMessage()))); }
+      catch(Exception e){ e.printStackTrace(); send(x,500,Json.stringify(Map.of("error","Something went wrong. Please try again."))); }
+  }
+  static void send(HttpExchange x,int status,String s)throws IOException {byte[]b=s.getBytes(StandardCharsets.UTF_8);x.getResponseHeaders().set("Content-Type","application/json; charset=utf-8");x.getResponseHeaders().set("Access-Control-Allow-Origin","*");x.sendResponseHeaders(status,b.length);x.getResponseBody().write(b);x.close();}
+  static Map<String,Object> query(String raw){Map<String,Object>m=new HashMap<>();if(raw!=null)for(String p:raw.split("&")){String[]a=p.split("=",2);try{m.put(URLDecoder.decode(a[0],"UTF-8"),a.length>1?URLDecoder.decode(a[1],"UTF-8"):"");}catch(Exception ignored){}}return m;}
+  static String str(Map<String,Object>m,String k){return Objects.toString(m.get(k),"").trim();}
+  static int num(Map<String,Object>m,String k,int d){try{return Integer.parseInt(str(m,k));}catch(Exception e){return d;}}
+
+  abstract static class Room {String id,number,category,description;int price,capacity;List<String>amenities;boolean active=true;Room(String id,String number,int price,int capacity,String description,List<String>a){this.id=id;this.number=number;this.price=price;this.capacity=capacity;this.description=description;amenities=a;}abstract String category();Map<String,Object> json(){return Map.of("id",id,"number",number,"category",category(),"price",price,"capacity",capacity,"description",description,"amenities",amenities,"active",active);}}
+  static class StandardRoom extends Room {StandardRoom(String i,String n,int p,int c,String d,List<String>a){super(i,n,p,c,d,a);}String category(){return "Standard";}}
+  static class DeluxeRoom extends Room {DeluxeRoom(String i,String n,int p,int c,String d,List<String>a){super(i,n,p,c,d,a);}String category(){return "Deluxe";}}
+  static class SuiteRoom extends Room {SuiteRoom(String i,String n,int p,int c,String d,List<String>a){super(i,n,p,c,d,a);}String category(){return "Suite";}}
+  static Room room(String id,String no,String cat,int price,int cap,String desc,List<String>a){return switch(cat.toLowerCase()){case "deluxe"->new DeluxeRoom(id,no,price,cap,desc,a);case "suite"->new SuiteRoom(id,no,price,cap,desc,a);default->new StandardRoom(id,no,price,cap,desc,a);};}
+  static class Customer {String name,email,phone;Customer(String n,String e,String p){name=n;email=e;phone=p;}Map<String,Object>json(){return Map.of("name",name,"email",email,"phone",phone);}}
+  static class Payment {String method,status;Payment(String m,String s){method=m;status=s;}Map<String,Object>json(){return Map.of("method",method,"status",status);}}
+  static class Booking {String id,roomId,checkIn,checkOut,status;Customer customer;int guests,total;Payment payment;Map<String,Object>json(Room r){long nights=ChronoUnit.DAYS.between(LocalDate.parse(checkIn),LocalDate.parse(checkOut));Map<String,Object>m=new LinkedHashMap<>();m.put("id",id);m.put("room",r.json());m.put("customer",customer.json());m.put("checkIn",checkIn);m.put("checkOut",checkOut);m.put("nights",nights);m.put("guests",guests);m.put("total",total);m.put("status",status);m.put("payment",payment.json());return m;}}
+  static class BookingManager {Store s;BookingManager(Store s){this.s=s;}List<Map<String,Object>>search(Map<String,Object>q){String ci=str(q,"checkIn"),co=str(q,"checkOut"),type=str(q,"type");int guests=num(q,"guests",1);List<Map<String,Object>>out=new ArrayList<>();for(Room r:s.rooms.values())if(r.active&&r.capacity>=guests&&(type.isEmpty()||type.equalsIgnoreCase("all")||r.category().equalsIgnoreCase(type))&&(ci.isEmpty()||co.isEmpty()||available(r.id,ci,co)))out.add(r.json());return out;}boolean available(String rid,String ci,String co){for(Booking b:s.bookings.values())if(b.roomId.equals(rid)&&b.status.equals("Confirmed")&&ci.compareTo(b.checkOut)<0&&co.compareTo(b.checkIn)>0)return false;return true;}
+    Object book(Map<String,Object>m){String name=str(m,"name"),email=str(m,"email"),phone=str(m,"phone"),ci=str(m,"checkIn"),co=str(m,"checkOut"),rid=str(m,"roomId"),method=str(m,"method");int guests=num(m,"guests",0);if(name.isBlank()||email.isBlank()||phone.isBlank())throw new IllegalArgumentException("Please enter your name, email and phone number.");try{if(!email.matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"))throw new Exception();}catch(Exception e){throw new IllegalArgumentException("Enter a valid email address.");}LocalDate in,out;try{in=LocalDate.parse(ci);out=LocalDate.parse(co);}catch(Exception e){throw new IllegalArgumentException("Choose valid check-in and check-out dates.");}if(!in.isBefore(out)||in.isBefore(LocalDate.now()))throw new IllegalArgumentException("Check-out must be after check-in and check-in cannot be in the past.");Room r=s.rooms.get(rid);if(r==null||!r.active||guests<1||guests>r.capacity)throw new IllegalArgumentException("That room cannot accommodate your party.");if(!available(rid,ci,co))throw new IllegalArgumentException("This room was just reserved for those dates. Please choose another.");if(!List.of("Credit / debit card","UPI","Cash").contains(method))throw new IllegalArgumentException("Choose a payment method.");boolean failed="Failed".equals(str(m,"simulate"));String paymentStatus=failed?"Failed":("Cash".equals(method)?"Pending":"Paid");Booking b=new Booking();b.id="HA-"+UUID.randomUUID().toString().substring(0,8).toUpperCase();b.roomId=rid;b.checkIn=ci;b.checkOut=co;b.guests=guests;b.total=(int)ChronoUnit.DAYS.between(in,out)*r.price;b.customer=new Customer(name,email,phone);b.payment=new Payment(method,paymentStatus);b.status=failed?"Payment Failed":"Confirmed";s.bookings.put(b.id,b);s.save();return b.json(r);}
+    Object lookup(String id){Booking b=s.bookings.get(id.toUpperCase());if(b==null)throw new IllegalArgumentException("No reservation found with that booking ID.");return b.json(s.rooms.get(b.roomId));}Object cancel(String id){Booking b=s.bookings.get(id.toUpperCase());if(b==null)throw new IllegalArgumentException("No reservation found with that booking ID.");if(!b.status.equals("Confirmed"))throw new IllegalArgumentException("This reservation has already been cancelled.");b.status="Cancelled";s.save();return b.json(s.rooms.get(b.roomId));}}
+  static class Store {Map<String,Room>rooms=new LinkedHashMap<>();Map<String,Booking>bookings=new LinkedHashMap<>();Path path;Store(Path p){path=p;load();if(rooms.isEmpty()){rooms.put("r1",room("r1","101","Standard",4200,2,"A calm, considered room for a restorative stay.",List.of("Queen bed","Wi-Fi","Rain shower","Breakfast")));rooms.put("r2",room("r2","204","Deluxe",6800,3,"A little more room to settle in, with thoughtful extras.",List.of("King bed","City view","Lounge chair","Breakfast")));rooms.put("r3",room("r3","501","Suite",12500,4,"A generous private retreat with room to celebrate.",List.of("Separate living room","Soaking tub","Minibar","Breakfast")));save();}}
+    Map<String,Object>admin(){List<Map<String,Object>>rr=new ArrayList<>();for(Room r:rooms.values()){Map<String,Object>m=new LinkedHashMap<>(r.json());m.put("available",r.active);rr.add(m);}List<Map<String,Object>>bb=new ArrayList<>();for(Booking b:bookings.values())bb.add(b.json(rooms.get(b.roomId)));return Map.of("rooms",rr,"bookings",bb);}
+    Object addRoom(Map<String,Object>m){String no=Main.str(m,"number"),cat=Main.str(m,"category"),desc=Main.str(m,"description");int price=Main.num(m,"price",0),cap=Main.num(m,"capacity",0);if(no.isBlank()||price<1||cap<1)throw new IllegalArgumentException("Enter a room number, positive price and capacity.");for(Room r:rooms.values())if(r.number.equalsIgnoreCase(no))throw new IllegalArgumentException("That room number already exists.");String id="r"+UUID.randomUUID().toString().substring(0,7);Room r=room(id,no,cat,price,cap,desc.isBlank()?"A thoughtfully appointed room for your stay.":desc,List.of("Wi-Fi","Breakfast"));rooms.put(id,r);save();return r.json();}
+    Object updateRoom(Map<String,Object>m){Room r=rooms.get(Main.str(m,"id"));if(r==null)throw new IllegalArgumentException("Room not found.");String no=Main.str(m,"number");int price=Main.num(m,"price",r.price),cap=Main.num(m,"capacity",r.capacity);if(price<1||cap<1||no.isBlank())throw new IllegalArgumentException("Room number, price and capacity are required.");r.number=no;r.price=price;r.capacity=cap;r.description=Main.str(m,"description");if(Boolean.TRUE.equals(m.get("active")))r.active=true;save();return r.json();}
+    Object removeRoom(String id){Room r=rooms.get(id);if(r==null)throw new IllegalArgumentException("Room not found.");r.active=false;save();return Map.of("ok",true);}
+    Object adminBooking(String id){Booking b=bookings.get(id.toUpperCase());if(b==null)throw new IllegalArgumentException("No reservation found.");return b.json(rooms.get(b.roomId));}
+    void save(){try{Files.createDirectories(path.getParent());List<Object>rs=new ArrayList<>(),bs=new ArrayList<>();for(Room r:rooms.values()){Map<String,Object>m=new LinkedHashMap<>(r.json());m.put("active",r.active);rs.add(m);}for(Booking b:bookings.values()){Map<String,Object>m=new LinkedHashMap<>(b.json(rooms.get(b.roomId)));m.put("roomId",b.roomId);bs.add(m);}Files.writeString(path,Json.stringify(Map.of("rooms",rs,"bookings",bs)));}catch(Exception e){throw new RuntimeException(e);}}
+    @SuppressWarnings("unchecked") void load(){try{if(!Files.exists(path))return;Map<String,Object>root=Json.object(Files.readString(path));for(Map<String,Object>m:(List<Map<String,Object>>)root.get("rooms")){List<String>a=(List<String>)m.get("amenities");Room r=room((String)m.get("id"),(String)m.get("number"),(String)m.get("category"),((Number)m.get("price")).intValue(),((Number)m.get("capacity")).intValue(),(String)m.get("description"),a);r.active=(Boolean)m.getOrDefault("active",true);rooms.put(r.id,r);}for(Map<String,Object>m:(List<Map<String,Object>>)root.get("bookings")){Map<String,Object>c=(Map<String,Object>)m.get("customer"),p=(Map<String,Object>)m.get("payment");Booking b=new Booking();b.id=(String)m.get("id");b.roomId=(String)m.get("roomId");b.checkIn=(String)m.get("checkIn");b.checkOut=(String)m.get("checkOut");b.guests=((Number)m.get("guests")).intValue();b.total=((Number)m.get("total")).intValue();b.status=(String)m.get("status");b.customer=new Customer((String)c.get("name"),(String)c.get("email"),(String)c.get("phone"));b.payment=new Payment((String)p.get("method"),(String)p.get("status"));bookings.put(b.id,b);}}catch(Exception e){System.err.println("Could not read saved hotel data: "+e);}}
+  }
+
+  /** Small JSON codec keeps the application runnable with only the JDK. */
+  static class Json {static String stringify(Object v){if(v==null)return"null";if(v instanceof String)return"\""+((String)v).replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n")+"\"";if(v instanceof Number||v instanceof Boolean)return v.toString();if(v instanceof Map){StringJoiner j=new StringJoiner(",","{","}");((Map<?,?>)v).forEach((k,x)->j.add(stringify(k.toString())+":"+stringify(x)));return j.toString();}if(v instanceof Iterable){StringJoiner j=new StringJoiner(",","[","]");for(Object x:(Iterable<?>)v)j.add(stringify(x));return j.toString();}return stringify(v.toString());}static Map<String,Object>object(String s){Object o=new Parser(s).parse();if(!(o instanceof Map))throw new IllegalArgumentException("Invalid request body.");return (Map<String,Object>)o;}
+    static class Parser {String s;int i;Parser(String s){this.s=s;}Object parse(){ws();Object x=value();ws();return x;}void ws(){while(i<s.length()&&Character.isWhitespace(s.charAt(i)))i++;}Object value(){ws();if(i>=s.length())return null;char c=s.charAt(i);if(c=='{'){i++;Map<String,Object>m=new LinkedHashMap<>();ws();while(i<s.length()&&s.charAt(i)!='}'){String k=(String)value();ws();i++;Object v=value();m.put(k,v);ws();if(s.charAt(i)==','){i++;ws();}else break;}i++;return m;}if(c=='['){i++;List<Object>l=new ArrayList<>();ws();while(i<s.length()&&s.charAt(i)!=']'){l.add(value());ws();if(s.charAt(i)==','){i++;ws();}else break;}i++;return l;}if(c=='"'){i++;StringBuilder b=new StringBuilder();while(i<s.length()&&s.charAt(i)!='"'){char z=s.charAt(i++);if(z=='\\'&&i<s.length()){char e=s.charAt(i++);b.append(e=='n'?'\n':e);}else b.append(z);}i++;return b.toString();}int st=i;while(i<s.length()&&",}] \r\n".indexOf(s.charAt(i))<0)i++;String t=s.substring(st,i);if(t.equals("true"))return true;if(t.equals("false"))return false;if(t.equals("null"))return null;try{return Integer.parseInt(t);}catch(Exception e){return t;}}}
+  }
+}
